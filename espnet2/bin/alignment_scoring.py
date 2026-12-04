@@ -119,7 +119,7 @@ def main(cmd=None) -> None:
 
     summary = {
         "boundary_averaging": "unit_then_utterance_then_corpus",
-        "duration_averaging": "matched_units_pooled",
+        "duration_averaging": "all_units_pooled",
         "n_reference_utts": len(reference),
         "missing_hypothesis_ids": missing,
         "hypothesis_ids_without_reference": extra,

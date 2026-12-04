@@ -9,7 +9,7 @@ import json
 import logging
 from io import BytesIO
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Iterator, NamedTuple, Optional
 
 import numpy as np
 import soundfile
@@ -125,12 +125,15 @@ def align_phones(
     duration: float,
     recording: str,
     offset: float,
+    emissions: Optional[np.ndarray] = None,
 ) -> Alignment:
     """Align word-grouped phones once, retaining both interval tiers.
 
     Args:
         audio: (samples,) waveform at the model sample rate.
         pronunciations: One phone list per word.
+        emissions: (T', V) CTC log emissions to align on instead of the
+            model's final layer for `audio` (e.g. an intermediate CTC layer).
     """
     if not words or len(words) != len(pronunciations):
         raise ValueError(f"{uid}: words and pronunciations must correspond")
@@ -138,7 +141,11 @@ def align_phones(
         check_phones(aligner, uid, word, phones)
 
     # One aligner "utterance" per word, so each segment is a word interval.
-    segments = aligner(audio, [" ".join(phones) for phones in pronunciations])
+    texts = [" ".join(phones) for phones in pronunciations]
+    if emissions is None:
+        segments = aligner(audio, texts)
+    else:
+        segments = aligner.align_emissions(emissions, duration, texts)
     if len(segments) != len(words):
         raise RuntimeError(f"{uid}: aligner returned a different number of words")
 
@@ -254,13 +261,22 @@ def get_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(cmd=None) -> None:
-    args = get_parser().parse_args(cmd)
-    logging.basicConfig(level=logging.INFO)
-    if args.input_fs is not None and args.input_fs <= 0:
-        raise ValueError("--input-fs must be positive")
-    aligner = load_aligner(args)
+class AlignmentInput(NamedTuple):
+    """Positional arguments of align_phones after the aligner."""
 
+    uid: str
+    audio: np.ndarray  # (samples,) at the model sample rate
+    words: list[str]
+    pronunciations: list[list[str]]
+    duration: float
+    recording: str
+    offset: float
+
+
+def read_inputs(
+    args: argparse.Namespace, aligner: ForcedAligner
+) -> Iterator[AlignmentInput]:
+    """Validate the data options and yield the selected utterances in key order."""
     # Inputs: text and audio IDs must agree; keys select a subset of them.
     text = read_2columns_text(args.text)
     audio = AudioReader(args.wav_scp, args.audio_type, args.input_fs)
@@ -284,7 +300,7 @@ def main(cmd=None) -> None:
         )
     cleaner = TextCleaner(getattr(aligner.model.asr_train_args, "cleaner", None))
 
-    def records() -> Iterator[Alignment]:
+    def inputs() -> Iterator[AlignmentInput]:
         for uid in keys:
             logging.info("Aligning %s", uid)
             words = cleaner(text[uid]).split()
@@ -304,8 +320,7 @@ def main(cmd=None) -> None:
                     waveform, orig_sr=rate, target_sr=aligner.sample_rate
                 )
             duration = len(waveform) / aligner.sample_rate
-            yield align_phones(
-                aligner,
+            yield AlignmentInput(
                 uid,
                 waveform,
                 words,
@@ -315,7 +330,18 @@ def main(cmd=None) -> None:
                 offset,
             )
 
-    write_alignments(args.output, records())
+    return inputs()
+
+
+def main(cmd=None) -> None:
+    args = get_parser().parse_args(cmd)
+    logging.basicConfig(level=logging.INFO)
+    if args.input_fs is not None and args.input_fs <= 0:
+        raise ValueError("--input-fs must be positive")
+    aligner = load_aligner(args)
+    inputs = read_inputs(args, aligner)
+
+    write_alignments(args.output, (align_phones(aligner, *item) for item in inputs))
     configuration = {
         k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()
     }

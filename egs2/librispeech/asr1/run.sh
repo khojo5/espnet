@@ -9,7 +9,7 @@ train_set="train_960_phn"
 valid_set="dev_phn"
 test_sets="test_clean_phn test_other_phn dev_clean_phn dev_other_phn"
 
-asr_config=conf/tuning/train_asr_conformer10_hop_length160_prior0.1.yaml
+asr_config=conf/tuning/train_asr_conformer10_hop_length160_inter.yaml
 lm_config=conf/tuning/train_lm_transformer2.yaml
 inference_config=conf/decode_asr.yaml
 

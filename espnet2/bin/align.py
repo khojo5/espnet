@@ -40,7 +40,7 @@ the same times it returns when it does.
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, List, Optional, Sequence, Union
+from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -177,10 +177,13 @@ class ForcedAligner:
                 return
 
     @torch.no_grad()
-    def log_probs(self, speech: np.ndarray) -> np.ndarray:
-        """CTC log posteriors for a recording, as (frames, vocabulary)."""
-        if self.s2t:
-            return self.model.ctc_log_probs(speech)
+    def encode(self, speech: np.ndarray):
+        """Encoder output (1, T', D) and the intermediate CTC layer outputs.
+
+        The intermediates are [(layer, (1, T', D)), ...] for an encoder with
+        `interctc_layer_idx` (e.g. self-conditioned CTC, whose conditioning is
+        applied as in training), and None otherwise.
+        """
         speech_t = (
             torch.tensor(speech).unsqueeze(0).to(getattr(torch, self.model.dtype))
         )
@@ -192,11 +195,22 @@ class ForcedAligner:
             }
         )
         if isinstance(enc, tuple):
-            enc = enc[0]
-        log_probs = self.network.ctc.log_softmax(enc)  # (1, T', V)
-        # Label-prior CTC (arXiv:2406.02560) scores alignment paths with priors.
+            return enc[0], enc[1]
+        return enc, None
+
+    def apply_prior(self, log_probs: torch.Tensor) -> torch.Tensor:
+        """Label-prior CTC (arXiv:2406.02560) scores alignment paths with priors."""
         if hasattr(self.network.ctc, "apply_prior"):
-            log_probs = self.network.ctc.apply_prior(log_probs)
+            return self.network.ctc.apply_prior(log_probs)
+        return log_probs
+
+    @torch.no_grad()
+    def log_probs(self, speech: np.ndarray) -> np.ndarray:
+        """CTC log posteriors for a recording, as (frames, vocabulary)."""
+        if self.s2t:
+            return self.model.ctc_log_probs(speech)
+        enc, _ = self.encode(speech)
+        log_probs = self.apply_prior(self.network.ctc.log_softmax(enc))  # (1, T', V)
         return log_probs[0].cpu().numpy()
 
     def __call__(
@@ -216,14 +230,20 @@ class ForcedAligner:
         Returns:
             One Segment per utterance, in the order given.
         """
-        import torchaudio
-
         if not list(utterances):
             raise ValueError("give the utterances to align")
         audio = self._read(speech)
-        emissions = self.log_probs(audio)
-        frames_per_sec = len(emissions) / (len(audio) / self._sample_rate())
+        emissions = self.log_probs(audio)  # (T', V)
+        return self.align_emissions(
+            emissions, len(audio) / self._sample_rate(), utterances
+        )
 
+    def targets(
+        self, utterances: Sequence[str], n_frames: int
+    ) -> Tuple[List[int], List[Tuple[int, int]]]:
+        """Token ids of all utterances and each utterance's [start, end) span."""
+        if not list(utterances):
+            raise ValueError("give the utterances to align")
         ids, spans = [], []
         for utterance in utterances:
             piece = self._ids(utterance)
@@ -237,14 +257,25 @@ class ForcedAligner:
         # them, a text that is a few frames too long got torchaudio's
         # "targets length is too long for CTC" instead of this sentence.
         repeats = sum(1 for first, second in zip(ids, ids[1:]) if first == second)
-        if len(ids) + repeats > len(emissions):
+        if len(ids) + repeats > n_frames:
             needed = f"{len(ids)} tokens"
             if repeats:
                 needed += f" and {repeats} blank(s) between repeated ones"
             raise ValueError(
-                f"{needed} to align against {len(emissions)} frames: "
+                f"{needed} to align against {n_frames} frames: "
                 f"this text cannot fit in this recording"
             )
+        return ids, spans
+
+    def viterbi(
+        self, emissions: np.ndarray, ids: List[int]
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Frame-level Viterbi path over (T', V) emissions, blanks included.
+
+        Returns:
+            Token id per frame (T',) and its log score per frame (T',).
+        """
+        import torchaudio
 
         labels, scores = torchaudio.functional.forced_align(
             torch.tensor(emissions).unsqueeze(0),
@@ -253,7 +284,18 @@ class ForcedAligner:
             torch.tensor([len(ids)]),
             blank=self.network.blank_id,
         )
-        merged = torchaudio.functional.merge_tokens(labels[0], scores[0].exp())
+        return labels[0], scores[0]
+
+    def align_emissions(
+        self, emissions: np.ndarray, duration: float, utterances: Sequence[str]
+    ) -> List[Segment]:
+        """Align utterances on given (T', V) log emissions of `duration` seconds."""
+        import torchaudio
+
+        frames_per_sec = len(emissions) / duration
+        ids, spans = self.targets(utterances, len(emissions))
+        labels, scores = self.viterbi(emissions, ids)
+        merged = torchaudio.functional.merge_tokens(labels, scores.exp())
 
         segments = []
         for (start, end), utterance in zip(spans, utterances):

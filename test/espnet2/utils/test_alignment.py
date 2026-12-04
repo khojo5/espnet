@@ -25,6 +25,17 @@ def test_paper_macro_error_and_pooled_duration():
     assert result["n_matched"] == 3
 
 
+def test_duration_averages_all_units_regardless_of_matching():
+    score = score_tier(
+        [Interval("a", 0, 0.1), Interval("b", 0.1, 0.4), Interval("sil", 0.4, 1)],
+        [Interval("a", 0, 0.1), Interval("c", 0.1, 0.5)],
+    )
+    result = summarize_tier([score], "P")
+    assert result["n_matched"] == 1
+    assert result["PDUR_ref_ms"] == pytest.approx(200)
+    assert result["PDUR_hyp_ms"] == pytest.approx(250)
+
+
 def test_shared_boundaries_are_two_unit_timestamps():
     result = score_tier(
         [Interval("a", 0, 0.2), Interval("b", 0.2, 0.4)],

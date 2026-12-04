@@ -166,20 +166,26 @@ class TierScore:
     reason: Optional[str]
 
 
-def score_tier(
+def match_units(
     reference: Optional[list[Interval]],
     hypothesis: Optional[list[Interval]],
     *,
     words: bool = False,
     phone_map: Optional[Mapping[str, str]] = None,
     silence_labels: Iterable[str] = SILENCE_LABELS,
-) -> TierScore:
-    """Match by labels only, then average both timestamp errors per unit."""
+) -> tuple[list[int], list[int], list[tuple[int, int]]]:
+    """Match evaluated units by labels only.
+
+    Returns:
+        Indices of the evaluated reference and hypothesis units (after
+        excluding silence, unknown and zero-length units), and the
+        (reference index, hypothesis index) pairs of the label-matched units.
+    """
     silence = {label.lower() for label in silence_labels}
 
-    def prepare(tier: Optional[list[Interval]]) -> tuple[list[Interval], list[str]]:
+    def prepare(tier: Optional[list[Interval]]) -> tuple[list[int], list[str]]:
         kept, labels = [], []
-        for interval in tier or []:
+        for index, interval in enumerate(tier or []):
             label = interval.label.lower() if words else interval.label
             if not words and phone_map is not None:
                 label = phone_map.get(label, label)
@@ -188,7 +194,7 @@ def score_tier(
                 or interval.start == interval.end
             ):
                 continue
-            kept.append(interval)
+            kept.append(index)
             labels.append(label)
         return kept, labels
 
@@ -202,6 +208,28 @@ def score_tier(
             pairs.append((ref[i], hyp[j]))
         i += operation != "ins"
         j += operation != "del"
+    return ref, hyp, pairs
+
+
+def score_tier(
+    reference: Optional[list[Interval]],
+    hypothesis: Optional[list[Interval]],
+    *,
+    words: bool = False,
+    phone_map: Optional[Mapping[str, str]] = None,
+    silence_labels: Iterable[str] = SILENCE_LABELS,
+) -> TierScore:
+    """Match by labels only, then average both timestamp errors per unit."""
+    ref_indices, hyp_indices, index_pairs = match_units(
+        reference,
+        hypothesis,
+        words=words,
+        phone_map=phone_map,
+        silence_labels=silence_labels,
+    )
+    ref = [reference[i] for i in ref_indices]
+    hyp = [hypothesis[j] for j in hyp_indices]
+    pairs = [(reference[i], hypothesis[j]) for i, j in index_pairs]
     error = sum((abs(r.start - h.start) + abs(r.end - h.end)) / 2 for r, h in pairs)
     reason = None
     if reference is None:
@@ -217,32 +245,38 @@ def score_tier(
         n_excluded_ref=len(reference or []) - len(ref),
         n_excluded_hyp=len(hypothesis or []) - len(hyp),
         boundary_error_ms=1000 * error / len(pairs) if pairs else None,
-        duration_ref_sum_ms=1000 * sum(r.end - r.start for r, _ in pairs),
-        duration_hyp_sum_ms=1000 * sum(h.end - h.start for _, h in pairs),
+        duration_ref_sum_ms=1000 * sum(r.end - r.start for r in ref),
+        duration_hyp_sum_ms=1000 * sum(h.end - h.start for h in hyp),
         reason=reason,
     )
 
 
 def summarize_tier(scores: Iterable[TierScore], prefix: str) -> dict[str, Any]:
-    """Boundary error is utterance-macro; duration is matched-unit-micro."""
+    """Boundary error is utterance-macro over matched units.
+
+    Duration is the mean length of all evaluated units of each side, pooled over
+    the corpus, independently of label matching.
+    """
     scores = list(scores)
     eligible = [s.boundary_error_ms for s in scores if s.boundary_error_ms is not None]
     matched = sum(s.n_matched for s in scores)
+    n_ref = sum(s.n_ref for s in scores)
+    n_hyp = sum(s.n_hyp for s in scores)
     return {
         f"{prefix}BE_ms": sum(eligible) / len(eligible) if eligible else None,
         f"{prefix}DUR_ref_ms": (
-            sum(s.duration_ref_sum_ms for s in scores) / matched if matched else None
+            sum(s.duration_ref_sum_ms for s in scores) / n_ref if n_ref else None
         ),
         f"{prefix}DUR_hyp_ms": (
-            sum(s.duration_hyp_sum_ms for s in scores) / matched if matched else None
+            sum(s.duration_hyp_sum_ms for s in scores) / n_hyp if n_hyp else None
         ),
         "n_eligible_utts": len(eligible),
         "n_excluded_utts": len(scores) - len(eligible),
-        "n_ref": sum(s.n_ref for s in scores),
-        "n_hyp": sum(s.n_hyp for s in scores),
+        "n_ref": n_ref,
+        "n_hyp": n_hyp,
         "n_matched": matched,
-        "n_unmatched_ref": sum(s.n_ref for s in scores) - matched,
-        "n_unmatched_hyp": sum(s.n_hyp for s in scores) - matched,
+        "n_unmatched_ref": n_ref - matched,
+        "n_unmatched_hyp": n_hyp - matched,
         "n_excluded_ref": sum(s.n_excluded_ref for s in scores),
         "n_excluded_hyp": sum(s.n_excluded_hyp for s in scores),
         "reason": None if eligible else "no_eligible_utterances",

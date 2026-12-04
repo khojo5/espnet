@@ -108,6 +108,34 @@ Checkpoint includes the following states.
 - Reporter state
 - torch.cuda.amp state (from torch=1.6)
 
+### Training-epoch state updates
+
+The normal ESPnet2 `Trainer` supports modules implementing the
+`TrainEpochEndHook` mixin from `espnet2.train.epoch_end_hook`.
+Its `on_train_epoch_end(epoch)` method receives the completed, one-based epoch
+number. The Trainer calls it once per distinct module, including shared modules,
+after validation and attention plotting, but before scheduler steps and checkpoint
+saving. Hooks run without gradients; the module may be in evaluation mode.
+
+For example, `LabelPriorCTC` accumulates training-frame posteriors and updates its
+label priors through this hook. The first epoch has no prior correction.
+Validation uses the same priors as training in that epoch, and updated priors
+take effect in the next epoch. The updated priors are included in the model
+state, so epoch-boundary resume restores them without repeating the update.
+Validation frames are not accumulated, and statistics are cleared after updating.
+Custom training loops must call `update_prior()` themselves at epoch end.
+
+Hooks are invoked on every DDP rank, not just rank zero. Each implementation must
+update only its own state and perform any required distributed collectives.
+All ranks must use the same module traversal order, including ranks without local
+statistics. CPU, single-GPU, and DDP execution are supported. Single-process
+multi-GPU `DataParallel` is rejected when a hook is present because replica-local
+statistics would be lost; use DDP instead.
+
+This integration applies only to the normal ESPnet2 Trainer and trainers that
+inherit its epoch loop. Independent epoch loops, including DeepSpeed and
+Lightning, and ESPnet3 are not connected to this dispatcher.
+
 ## Transfer learning / Fine tuning using pretrained model
 
 Use `--init_param <file_path>:<src_key>:<dst_key>:<exclude_keys>`

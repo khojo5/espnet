@@ -139,9 +139,9 @@ PBE（音素境界誤差）・WBE（単語境界誤差）は、対応付けら�
 隣接区間で共有される境界の重複は除去しません。
 これは、境界を重複除去してマイクロ平均MAEを求める現在のFA-Benchとは異なります。
 
-PDUR（音素区間長）・WDUR（単語区間長）は、**同じ対応付け済み区間の集合**について、
-全発話の区間をまとめて求める平均区間長です。
-予測と参照の値を別々に出力します。すべての指標の単位はmsです。
+PDUR（音素区間長）・WDUR（単語区間長）は、対応付けとは関係なく、
+評価対象（下記の除外後）の全区間について全発話をまとめて求める平均区間長です。
+予測と参照の値をそれぞれの全区間から別々に出力します。すべての指標の単位はmsです。
 区間長は誤差ではないため、小さいほど良いとは限りません。
 
 単語は大文字・小文字を区別せずに対応付けますが、アポストロフィは保持します。
@@ -157,6 +157,159 @@ PDUR（音素区間長）・WDUR（単語区間長）は、**同じ対応付け�
 `per_utterance.jsonl` を出力します。
 対応付けできた・できなかった区間数、除外区間、欠落・空の予測、利用できない層を明示します。
 定義できない指標は0ではなく `null`・`NA` として出力します。
-発音の違いがある場合に対応付けできた区間だけで評価する処理は、
+発音の違いがある場合にPBE/WBEを対応付けできた区間だけで評価する処理は、
 論文の対応区間に対する式を拡張したものです。
 論文の表の厳密な再現とは主張せず、対応付けできた区間の割合も併せて報告してください。
+
+## CTC出力とアライメントの分析
+
+通常のCTC・Label Prior CTC・SC-CTCの出力特性とアライメント精度を比較するための分析ツールです。
+学習・推論・評価のステージとは独立しており、学習済みモデルをそのまま使います（追加学習なし）。
+Stage 0で作成した参照（`data/reference/<set>.jsonl`）と発音を使うため、事前にStage 0を実行してください。
+
+### 実行方法
+
+複数モデルの分析・比較図・統計量の一覧は、`run_ctc_analysis.sh` でまとめて実行できます。
+
+```bash
+cd egs2/librispeech/align1
+. ./path.sh
+./run_ctc_analysis.sh --device cuda --num-utts 100 \
+    --plot-utt-ids "1089-134686-0000 1089-134686-0001" --time-range "0 3"
+```
+
+- Stage 1：`--models`（`名前=ASRのexpディレクトリ` を空白区切りで指定）の各モデルについて、
+  以下の `ctc_alignment_analysis` を実行します。
+  デフォルトは通常のCTC（`ctc`）、Label Prior CTC（`prior0.3`、`prior0.1`）、SC-CTC（`sc`）で、
+  モデルファイルは各ディレクトリの `--model-file`（デフォルト：`valid.cer_ctc.best.pth`）です。
+  `--interctc-models`（デフォルト：`"ctc sc"`）で指定したモデルだけ、`--interctc-layer-idx`（デフォルト：`"3 6 9"`）の中間層も分析します。
+  それ以外のモデルは最終層（`final`）だけを分析します。
+  中間CTCを持たないモデル（通常のCTCなど）では、追加学習はせず、推論時だけ各層の出力（`after_norm` 適用後）に最終層のCTCヘッドを適用します。
+  self-conditioning は行わないので、最終層の出力は変わりません。
+  中間CTCを持つモデル（SC-CTC）では、学習時と同じ層を指定する必要があります（異なる場合はエラー）。
+- Stage 2：`<set>/compare/final/` に全モデルの最終層を、`<set>/compare/<名前>_layers/` に中間CTCを持つモデルの全層を並べた図を出力します。
+  ピーク相対位置のヒストグラム（`peak_rel_pos_hist.png`）と、
+  ラベル・blankを色分けしたViterbi pathの確率の図（`<utt>_posterior.png`、[出力](#出力)を参照）も出力します。
+- Stage 3：全モデル・全層の `stats/summary.csv` に `model` 列を加えて `<set>/summary.csv` にまとめ、主な指標を表で表示します。
+
+結果は `--output-root`（デフォルト：`exp/ctc_analysis`）の下の `<set>/` に保存します。
+`--num-utts 0`（デフォルト）で各セットの全発話を分析します。
+`--test-sets`、`--stage`・`--stop-stage`（1〜3）、`--num-plot-utts` も指定できます。
+
+各スクリプトを個別に実行する場合は、次のようにします。
+
+```bash
+cd egs2/librispeech/align1
+. ./path.sh
+
+# 1モデルの全CTC層を分析する（SC-CTCでは layer3, layer6, layer9, final）
+python -m espnet2.bin.ctc_alignment_analysis \
+    --wav-scp ../asr1/data/test_clean/wav.scp --text ../asr1/data/test_clean/text \
+    --pronunciations data/reference/test_clean.pronunciations.jsonl \
+    --reference data/reference/test_clean.jsonl \
+    --key-file data/reference/test_clean.keys \
+    --asr-train-config ../asr1/exp/asr_conformer-ctc_sc/config.yaml \
+    --asr-model-file ../asr1/exp/asr_conformer-ctc_sc/valid.cer_ctc.best.pth \
+    --device cuda --output-dir exp/ctc_analysis/sc/test_clean \
+    --plot-utt-ids 1089-134686-0000 1089-134686-0001
+
+# 複数モデル・複数層を同じ発話で並べて比較する（推論は不要）
+python -m espnet2.bin.ctc_alignment_plot \
+    --input ctc=exp/ctc_analysis/ctc/test_clean \
+    --input prior0.3=exp/ctc_analysis/prior0.3/test_clean \
+    --input sc=exp/ctc_analysis/sc/test_clean \
+    --layers final --utt-ids 1089-134686-0000 --time-range 0 3 \
+    --output-dir exp/ctc_analysis/compare/test_clean --peak-hist
+```
+
+主なオプションは次のとおりです。
+
+- `--key-file`：分析する発話IDの一覧です。少数の発話で試す場合は `head -n 10 data/reference/test_clean.keys > keys` などで作成します。
+- `--layers`：分析する層です（例：`layer6 final`）。デフォルトは全CTC層で、中間CTCのないモデルでは `final` のみです。
+- `--interctc-layer-idx`：中間CTCのないモデルで、指定したエンコーダ層（例：`3 6 9`）にも最終層のCTCヘッドを適用して分析します（`layer3` などとして出力）。
+- `--plot-utt-ids`：可視化する発話IDです。指定しない場合は、分析した先頭 `--num-plot-utts` 発話（デフォルト：3）を可視化します。
+  フレーム単位の確率は、可視化する発話についてのみ `frames/<utt>.npz` に保存します。
+  `ctc_alignment_plot` で比較できるのは、各モデルの分析時に保存した発話だけです。
+- `ctc_alignment_plot` の `--vocabulary all`：ヒートマップの行を、発話内の音素ではなく全トークンにします。
+  `--time-range`：表示する時間範囲（秒）です。`--peak-hist`：ピーク相対位置のヒストグラムも出力します。
+- `--phone-map`、`--silence-labels`：評価（Stage 2）と同じ意味です。
+
+GPUを使う場合は `--device cuda` を指定してください。1プロセスで処理するため、`--nj` には対応していません。
+
+### 出力
+
+`--output-dir` に次のファイルを保存します。
+
+| ファイル | 内容 |
+| --- | --- |
+| `stats/summary.csv` | 層ごとの統計量とPBE・PDUR・WBE・WDUR |
+| `stats/per_utterance.csv` | 層・発話ごとの統計量 |
+| `stats/per_phone.csv` | 層・音素ごとのピーク位置（参照音素と対応付けできたもののみ） |
+| `<layer>/hyp.jsonl` | 各層のCTC出力による強制アライメント結果（推論と同じ形式） |
+| `<layer>/score/` | 各層の評価結果（Stage 2と同じ形式） |
+| `reference.jsonl` | 分析した発話の参照（評価に使用） |
+| `frames/<utt>.npz`・`plots/<utt>.png`・`plots/<utt>_posterior.png` | 可視化用のフレーム単位データとその図 |
+
+図は、共通の時間軸（秒）上に、上から順に次の内容を示します。
+モデル・層ごとに2〜5段目を繰り返します。
+
+1. `reference`：正解音素区間（`sil`・`sp`・`spn` などは灰色の斜線）
+2. ヒートマップ：Softmax後のCTC出力確率です。行はblankと、発話内の音素（出現順）です。
+   Viterbi pathを、非blankは赤、blankは白の点で重ねて表示します。
+3. `argmax`：フレームごとのArgmaxラベルです（blankは灰色）。
+4. `Viterbi`：Viterbi探索によるフレームごとのパスです（blankを含む、後処理前）。
+   ▼は各音素出現のピーク位置です。
+5. `estimated`：後処理後の推定音素区間（`<layer>/hyp.jsonl` と同じもの）
+
+正解音素の境界は、すべての段に破線で重ねて表示します。
+
+`plots/<utt>_posterior.png`（`ctc_alignment_plot` では `<utt>_posterior.png`）は、
+Less Peaky論文（Huang et al., 2024）のFig. 1と同じ形式の図です。
+横軸は時間（秒）、縦軸はフレームごとのViterbi path上のトークンの確率（Softmax後）で、モデル・層ごとに1段を示します。
+ラベル（非blank）のフレームは確率の高さのオレンジの棒で、同じ単語内の音素間のblankは白、
+単語間と発話前後のblankは水色で塗り分けます。
+最上段は正解音素区間で、正解音素の境界を破線で重ねて表示します。
+図の上部には、正解の単語列（`reference.jsonl` の `words`）を `Transcript: "..."` として、`--time-range` によらず発話全体を表示します。
+
+### 処理の流れと既存処理との対応
+
+- 中間層の出力は、通常の推論と同じエンコーダのforward（SC-CTCのconditioningを適用したもの）で得られる、
+  `interctc_layer_idx` の各層の出力（`after_norm` 適用後）を、共有のCTCヘッドに通して求めます。
+- 強制アライメントは、各層の出力に対して既存の `ForcedAligner`（`torchaudio.functional.forced_align` と `merge_tokens`）と
+  `alignment_inference.align_phones` をそのまま適用します。
+  最終層の結果は `alignment_inference` の出力と一致します。
+- Label Prior CTCのモデルでは、既存の推論と同様に、Viterbi探索にはラベル事前分布を適用したスコアを使います。
+  ヒートマップ、平均blank出力確率、Argmax、ピークには、事前分布を適用しないSoftmax出力を使います。
+- 評価は `alignment_scoring` をそのまま使うため、PBE・PDURなどの定義と、`sil`・`sp`・`spn`・`<unk>` などの除外条件はStage 2と同じです。
+
+### 時間軸
+
+`T` フレームの出力に対して、既存の推論と同じく `frames_per_sec = T / 発話長` とし、
+フレーム `t` が `[t, t+1) / frames_per_sec` 秒を表すものとします。
+サブサンプリング（conv2d、約4倍）後のフレーム間隔は約40 msです。
+推定境界はこの対応で求めるため、ピーク位置などもフレーム中心 `(t + 0.5) / frames_per_sec` で表し、推定境界と同じ時間軸で正解境界と比較します。
+なお、conv2dの受容野の中心はこの対応より約10 ms後ろになります（フレームシフト10 msの入力に対して `4t + 3` フレーム目）。
+既存の推論・評価との整合性を優先し、この補正は行いません。
+
+### 指標の定義
+
+フレーム単位の統計量は分析対象の全フレーム、ピークの統計量は対応付けできた全音素について、全発話をまとめて（プールして）求めます。
+`per_utterance.csv` には同じ指標を発話ごとに出力します。
+
+| 指標 | 定義 |
+| --- | --- |
+| `mean_blank_prob` | Softmax後のblank確率の全フレーム平均 |
+| `argmax_blank_ratio` | フレームごとのArgmaxがblankであるフレームの割合 |
+| `viterbi_blank_ratio` | Viterbi pathでblankに割り当てられたフレームの割合 |
+| `peak_rel_pos_mean`・`_median`・`_std` | 正解音素区間に対するピークの相対位置 `(ピーク時刻 − 正解開始) / (正解終了 − 正解開始)` の平均・中央値・標準偏差。0が開始、1が終了 |
+| `peak_before_ratio`・`peak_after_ratio` | 相対位置が0未満・1より大きい音素の割合 |
+| `peak_outside_ratio` | ピークが正解音素区間外にある（相対位置が0未満または1より大きい）音素の割合 |
+| `PBE_ms` など | 各層の強制アライメントを `alignment_scoring` で評価した値（上記「評価指標」を参照） |
+
+ピークは次の手順で求めます。
+
+1. Viterbi pathの連続する同一の非blankフレームを1つの音素出現とします（`merge_tokens` と同じ規則）。
+   k番目の出現は、目標音素列のk番目の音素と推定区間に対応します。同じ音素が複数回出現しても区別されます。
+2. 各出現について、Viterbi pathでその出現に割り当てられたフレームのうち、その音素の出力確率が最大のフレームをピークとします。
+3. 推定音素と正解音素を、PBEと同じラベルによるLevenshtein対応付け（`match_units`）で対応付けます。
+   対応付けできた音素だけを集計します。除外ラベル（`sil`・`sp`・`spn` など）は集計しません。

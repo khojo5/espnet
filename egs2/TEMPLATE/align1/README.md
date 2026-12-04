@@ -114,7 +114,7 @@ VAD・時間伸縮・区間長拡張は行いません。
 
 PBE/WBEは各対応区間の開始・終了時刻の絶対誤差を平均し、発話内で平均してから発話間で平均します。
 共有境界の重複は除去しません。
-PDUR/WDURは同じ対応区間の集合について全発話をまとめた平均区間長で、参照・予測を別々に出力します。
+PDUR/WDURは対応付けに関係なく、評価対象の全区間について全発話をまとめた平均区間長で、参照・予測を別々に出力します。
 単位はmsです。区間長は誤差ではありません。
 
 対応付けは時刻ではなくラベル列のLevenshteinアライメントで行います。
@@ -126,3 +126,10 @@ PDUR/WDURは同じ対応区間の集合について全発話をまとめた平�
 [LibriSpeechのレシピ](../../librispeech/align1/README.md) に指標・参照データの詳細があります。
 LibriSpeechの `run.sh` は、分割名 `test_clean` などをTextGridの `test-clean` などに変換します。
 MFAなどで自動生成した参照に対する結果は、人手正解に対する精度ではなく参照との一致度として扱ってください。
+
+## CTC出力とアライメントの分析
+
+学習済みモデルの各CTC層（SC-CTCなどの中間層と最終層）の出力確率・Viterbi path・推定境界を、
+`espnet2.bin.ctc_alignment_analysis` で集計し、`espnet2.bin.ctc_alignment_plot` で可視化できます。
+Stage 0の参照・発音を使い、追加学習は行いません。
+使い方と指標の定義は [LibriSpeechのレシピ](../../librispeech/align1/README.md#ctc出力とアライメントの分析) を参照してください。
